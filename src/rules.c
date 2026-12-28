@@ -6,11 +6,20 @@ constexpr long long NEVER = LLONG_MAX; // value of `end` if the reminder never e
 constexpr int RULE_TEXT = 1000; // bytes. A row with a longer text is a bad line
 constexpr int VOICE_NAME = 200;
 
-enum { TEXT_CELL, START, END, INTERVAL, SPEED, COUNT, TTS, CELLS };
+enum { TEXT_CELL, START, END, INTERVAL, SPEED, COUNT, TTS, SIDE, VOLUME, ROLE, CELLS };
 /// Column names in the order of the file.
-static const char *const COLUMNS[CELLS] = {"reminder", "start", "end", "interval", "reading speed", "count", "TTS"};
+static const char *const COLUMNS[CELLS] = {
+    "reminder", "start", "end", "interval", "reading speed", "count", "TTS", "side", "volume", "role",
+};
+constexpr int OLD_CELLS = 7; // older files have no side, volume and role
 
 typedef enum { SPEECH, BEEP, PING } Sound;
+
+/// Team that a rule is for. The team of the player is RADIANT or DIRE.
+typedef enum { COMMON, RADIANT, DIRE } Side;
+
+/// Roles of the player. A rule can also be for all of them: common, or empty.
+static const char *const ROLES[] = {"hard support", "support", "mid lane", "safe lane", "off lane"};
 
 /// One line of TTS_options.txt.
 typedef struct { long long id; char name[VOICE_NAME]; } Voice;
@@ -26,20 +35,74 @@ typedef struct {
     double speed;
     int count; // play this many times in a row
     char voice[VOICE_NAME]; // empty = voice of the TTS line
+    Side side;
+    int volume; // percent of the volume of the app, 0 to 100
+    const char *role; // one of ROLES, empty = common
 } Rule;
 typedef struct { Rule *items; int count, room; } Rules;
 
 static bool same_rule(const Rule *a, const Rule *b) {
     return a->sound == b->sound && a->start == b->start && a->end == b->end && a->interval == b->interval
-        && a->speed == b->speed && a->count == b->count && same(a->text, b->text) && same(a->voice, b->voice);
+        && a->speed == b->speed && a->count == b->count && a->side == b->side && a->volume == b->volume
+        && same(a->role, b->role) && same(a->text, b->text) && same(a->voice, b->voice);
 }
 
 /// The cells of a table line. All of them are parts of `buffer`. Give it back with `free(cells.buffer)`.
 typedef struct { char *buffer; char *at[CELLS]; } Cells;
 
-/// Missing cells are empty.
+static bool is_digits(const char *text) { return *text && text[strspn(text, "0123456789")] == 0; }
+
+/// Only digits. Return false if it is not a number, or too big.
+static bool read_number(const char *text, long long *out) {
+    if (!is_digits(text)) return false;
+    *out = strtoll(text, NULL, 10); // the biggest one if it does not fit
+    return *out <= UINT32_MAX;
+}
+
+/// "50%" or "50" -> 50. Return false if it is not 0 to 100.
+static bool read_percent(const char *text, int *out) {
+    char part[20];
+    size_t size = strlen(text);
+    if (size >= sizeof part) return false;
+    set_text(part, text);
+    if (size > 0 && part[size - 1] == '%') part[size - 1] = 0;
+    long long number;
+    if (!read_number(trim(part), &number) || number > 100) return false;
+    *out = (int)number;
+    return true;
+}
+
+/// How the table and the file show a volume: "50" -> "50%", and 100 is empty. Wrong text stays. The text can get 1 byte
+/// longer.
+static void clean_percent(char *text) {
+    int number;
+    if (!read_percent(text, &number)) return;
+    if (number == 100) *text = 0;
+    else sprintf(text, "%d%%", number);
+}
+
+/// "Dire" -> DIRE, empty = COMMON. Return false if it is wrong.
+static bool read_side(const char *text, Side *out) {
+    if (!*text || _stricmp(text, "common") == 0) *out = COMMON;
+    else if (_stricmp(text, "radiant") == 0) *out = RADIANT;
+    else if (_stricmp(text, "dire") == 0) *out = DIRE;
+    else return false;
+    return true;
+}
+
+/// The text of ROLES, empty = common. NULL = wrong.
+static const char *read_role(const char *text) {
+    if (!*text || _stricmp(text, "common") == 0) return "";
+    for (int i = 0; i < count_of(ROLES); i++) if (_stricmp(text, ROLES[i]) == 0) return ROLES[i];
+    return NULL;
+}
+
+/// Missing cells are empty, and so are side and role "common" and the volume "100%".
 static Cells split_row(const char *line) {
-    Cells cells = {.buffer = copy_text(line)};
+    size_t size = strlen(line);
+    constexpr int PERCENT = 20;
+    Cells cells = {.buffer = make(size + 1 + PERCENT)};
+    memcpy(cells.buffer, line, size + 1);
     char *rest = cells.buffer;
     for (int i = 0; i < CELLS; i++) {
         char *end = rest + strcspn(rest, "|");
@@ -56,16 +119,15 @@ static Cells split_row(const char *line) {
         while (ends_with(text, QUOTES[i])) text[strlen(text) - strlen(QUOTES[i])] = 0;
     }
     cells.at[TEXT_CELL] = text;
+    if (_stricmp(cells.at[SIDE], "common") == 0) *cells.at[SIDE] = 0;
+    if (_stricmp(cells.at[ROLE], "common") == 0) *cells.at[ROLE] = 0;
+    if (strlen(cells.at[VOLUME]) < PERCENT - 1) { // it can get longer, so it moves behind the line
+        char *percent = cells.buffer + size + 1;
+        memcpy(percent, cells.at[VOLUME], strlen(cells.at[VOLUME]) + 1);
+        clean_percent(percent);
+        cells.at[VOLUME] = percent;
+    }
     return cells;
-}
-
-static bool is_digits(const char *text) { return *text && text[strspn(text, "0123456789")] == 0; }
-
-/// Only digits. Return false if it is not a number, or too big.
-static bool read_number(const char *text, long long *out) {
-    if (!is_digits(text)) return false;
-    *out = strtoll(text, NULL, 10); // the biggest one if it does not fit
-    return *out <= UINT32_MAX;
 }
 
 /// "02:30" -> 150
@@ -112,7 +174,7 @@ static const char *read_voice(const char *text, const Voices *voices) {
 }
 
 static bool read_cells(char *const cells[CELLS], const Voices *voices, Rule *rule) {
-    *rule = (Rule){.end = NEVER, .count = 1};
+    *rule = (Rule){.end = NEVER, .count = 1, .volume = 100, .role = ""};
     const char *text = cells[TEXT_CELL];
     size_t size = strlen(text);
     if (size == 0 || size >= RULE_TEXT) return false;
@@ -128,6 +190,11 @@ static bool read_cells(char *const cells[CELLS], const Voices *voices, Rule *rul
     if (!read_speed(cells[SPEED], &rule->speed)) return false;
     long long count = 1;
     if (*cells[COUNT] && !read_number(cells[COUNT], &count)) return false;
+    if (!read_side(cells[SIDE], &rule->side)) return false;
+    if (*cells[VOLUME] && !read_percent(cells[VOLUME], &rule->volume)) return false;
+    const char *role = read_role(cells[ROLE]);
+    if (!role) return false;
+    rule->role = role;
     const char *voice = read_voice(cells[TTS], voices);
     if (!voice || rule->interval < 0 || count < 1 || count > 20) return false;
     rule->count = (int)count;
@@ -142,6 +209,11 @@ static bool read_rule(const char *line, const Voices *voices, Rule *rule) {
     bool good = read_cells(cells.at, voices, rule);
     free(cells.buffer);
     return good;
+}
+
+/// True if this rule plays for a player of this team with this role.
+static bool is_for(const Rule *rule, Side team, const char *role) {
+    return (rule->side == COMMON || rule->side == team) && (!*rule->role || same(rule->role, role));
 }
 
 /// True if this rule will not play again in this match.

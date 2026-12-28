@@ -14,6 +14,7 @@ static const char WINDOW_TITLE[] = "Dota 2 reminders";
 constexpr UINT TICK = 250; // milliseconds. How often the window looks for something new to draw
 enum { TICK_TIMER = 1, TIP_TIMER, ARROW_TIMER }; // ARROW_TIMER scrolls again while an arrow of a scrollbar is pressed
 constexpr double GLOW_TIME = 4.0; // seconds that a rule glows after it played
+constexpr double OTHERS = 0.7; // how much the rows of the other team and the other roles fade
 constexpr double GLOW_STEPS = 16.0; // from full light to normal, one step per tick
 
 constexpr int BANNER = 88;
@@ -33,7 +34,8 @@ constexpr int ARROW = 17; // width of the arrow in fields with a list
 constexpr int LIST_ROW = 22;
 constexpr int VOLUME_WIDTH = 140;
 static const RECT HERO_AREA = {58, 101, 265, 132};
-static const RECT VOICE_AREA = {392, 101, 671, 132};
+static const RECT TEAM_AREA = {321, 101, 417, 132};
+static const RECT ROLE_AREA = {475, 101, 608, 132};
 
 constexpr int PLANETS_COUNT = 3; // hour, minute, second
 constexpr int PLANET_STEPS = 4; // rows of planets.png: moved by 1/4 pixel right (4 times) and down
@@ -46,10 +48,13 @@ constexpr int DIGIT_HEIGHT = 68;
 constexpr int DIGIT_STEP = 24; // from one digit to the next, the light overlaps
 
 /// Columns in the order of the window: number in `COLUMNS`, width, help while a cell is open.
-static const int SHOWN[CELLS] = {TEXT_CELL, START, INTERVAL, END, COUNT, TTS, SPEED};
-static const int WIDTHS[CELLS] = {280, 76, 92, 76, 72, 250, 140};
+static const int SHOWN[CELLS] = {TEXT_CELL, VOLUME, SIDE, ROLE, START, INTERVAL, END, COUNT, TTS, SPEED};
+static const int WIDTHS[CELLS] = {232, 70, 92, 132, 68, 84, 74, 72, 236, 128};
 static const char *const HELP[CELLS] = {
     "text to speak, or [beep] or [ping] for a sound",
+    "percent of the volume at the top, 0 to 100%",
+    "common, radiant or dire. Empty = common",
+    "common, or one of the roles in the list. Empty = common",
     "first time, mm:ss, empty = 00:00",
     "play again after mm:ss, empty = once",
     "last time, mm:ss or inf",
@@ -64,6 +69,8 @@ typedef enum { RELOAD, MUTE, ADD, UNDO, REDO, SAVE, BUTTONS } Button;
 typedef enum {
     HIT_NOTHING,
     HIT_HERO,
+    HIT_TEAM,
+    HIT_ROLE,
     HIT_VOICE,
     HIT_BUTTON, // item = Button
     HIT_VOLUME,
@@ -87,9 +94,9 @@ typedef struct {
 } Press;
 
 /// Part of the window that gets the keys. Bigger numbers are buttons. The text fields have the focus of Windows.
-enum { FOCUS_HERO, FOCUS_VOICE, FOCUS_TABLE, FOCUS_BUTTON };
+enum { FOCUS_HERO, FOCUS_TEAM, FOCUS_ROLE, FOCUS_VOICE, FOCUS_TABLE, FOCUS_BUTTON };
 
-typedef enum { LIST_CLOSED, LIST_HERO, LIST_VOICE, LIST_CELL } ListOf;
+typedef enum { LIST_CLOSED, LIST_HERO, LIST_TEAM, LIST_ROLE, LIST_VOICE, LIST_CELL } ListOf;
 
 /// What to do after unsaved changes are saved or thrown away.
 typedef struct {
@@ -155,6 +162,8 @@ static struct {
     int left; // pixels
 
     char chosen[NAME_SIZE]; // hero
+    Side team; // of the player, RADIANT or DIRE
+    const char *role; // of the player, one of ROLES
     int editor_line; // the open cell, -1 = none
     int editor_column;
     ListOf opened; // the open list
@@ -297,10 +306,16 @@ static bool same_hit(Hit a, Hit b) { return a.kind == b.kind && a.item == b.item
 
 // -------------------------------------------------------------------- places
 
+/// Radiant or Dire, as in the list and in last_team.txt.
+static const char *team_name(Side team) { return team == DIRE ? "dire" : "radiant"; }
+
+/// It gets smaller in a narrow window, so the volume bar has space.
+static RECT voice_area(void) { return rect(732, 101, min(987, app.width - 321), 132); }
+
 static RECT button_area(Button button) {
     int x = 0, y = app.height - 48;
     switch (button) {
-        case RELOAD: x = 677; y = 98; break;
+        case RELOAD: x = voice_area().right + 6; y = 98; break;
         case MUTE: x = app.width - 56; y = 98; break;
         case ADD: x = 12; break;
         case UNDO: x = 68; break;
@@ -376,7 +391,8 @@ static int editor_kind(void) { return is_editing() ? SHOWN[app.editor_column] : 
 /// The open cell has a list, or arrows for the count.
 static bool has_arrow(void) {
     int kind = editor_kind();
-    return kind == TEXT_CELL || kind == END || kind == SPEED || kind == COUNT || kind == TTS;
+    return kind == TEXT_CELL || kind == SIDE || kind == VOLUME || kind == ROLE || kind == END || kind == SPEED
+        || kind == COUNT || kind == TTS;
 }
 
 static RECT thumb_down(const Layout *l) {
@@ -397,7 +413,9 @@ static Hit find_hit(int x, int y) {
     }
     for (int i = 0; i < BUTTONS; i++) if (contains(button_area(i), x, y)) return (Hit){HIT_BUTTON, i};
     if (contains(HERO_AREA, x, y)) return (Hit){HIT_HERO};
-    if (contains(VOICE_AREA, x, y)) return (Hit){HIT_VOICE};
+    if (contains(TEAM_AREA, x, y)) return (Hit){HIT_TEAM};
+    if (contains(ROLE_AREA, x, y)) return (Hit){HIT_ROLE};
+    if (contains(voice_area(), x, y)) return (Hit){HIT_VOICE};
     if (contains(volume_area(), x, y)) return (Hit){HIT_VOLUME};
     if (contains(l.down, x, y)) return (Hit){HIT_SCROLL_DOWN};
     if (contains(l.right, x, y)) return (Hit){HIT_SCROLL_RIGHT};
@@ -548,8 +566,12 @@ static void draw_bars(void) {
     voice_name(voice, &app.voices, text, sizeof text);
     draw_text("Hero", rect(14, 101, 58, 132), FONT_TEXT, INK, DT_LEFT);
     draw_field(HERO_AREA, "", focus == app.hero_edit);
-    draw_text("Default TTS", rect(285, 101, 390, 132), FONT_TEXT, INK, DT_LEFT);
-    draw_field(VOICE_AREA, text, in_window && app.focus == FOCUS_VOICE);
+    draw_text("Side", rect(283, 101, 321, 132), FONT_TEXT, INK, DT_LEFT);
+    draw_field(TEAM_AREA, team_name(app.team), in_window && app.focus == FOCUS_TEAM);
+    draw_text("Role", rect(435, 101, 475, 132), FONT_TEXT, INK, DT_LEFT);
+    draw_field(ROLE_AREA, app.role, in_window && app.focus == FOCUS_ROLE);
+    draw_text("Default TTS", rect(626, 101, 730, 132), FONT_TEXT, INK, DT_LEFT);
+    draw_field(voice_area(), text, in_window && app.focus == FOCUS_VOICE);
 
     RECT area = volume_area();
     int volume = get_volume();
@@ -567,6 +589,24 @@ static void draw_bars(void) {
     else draw_text(app.status, status_area(), FONT_TEXT, app.status_ink, DT_RIGHT);
 }
 
+/// The rule is for the other team or another role. This does not change its checkbox, and it can still be edited.
+static bool is_for_others(int number) {
+    const FileRow *row = &app.file.rows.items[number];
+    if (!app.rows.items[number].good && !row->disabled) return false; // bad rows stay red
+    Side side;
+    if (read_side(row->cells.at[SIDE], &side) && side != COMMON && side != app.team) return true;
+    const char *role = read_role(row->cells.at[ROLE]);
+    return role && *role && !same(role, app.role);
+}
+
+/// What the table shows in a cell.
+static const char *cell_text(int number, int kind) {
+    if (kind == TTS) return app.rows.items[number].voice;
+    const char *text = app.file.rows.items[number].cells.at[kind];
+    if (*text) return text;
+    return kind == SIDE || kind == ROLE ? "common" : kind == VOLUME ? "100%" : "";
+}
+
 /// Background and text color of a row.
 static void row_colors(int number, Color *back, Color *ink) {
     const FileRow *row = &app.file.rows.items[number];
@@ -580,6 +620,11 @@ static void row_colors(int number, Color *back, Color *ink) {
         if (part <= 0.0) continue;
         *back = mix(selected ? SELECTED : PANEL, GOLD, part);
         *ink = mix(selected ? WHITE : INK, BACK, fmin(part * 1.6, 1.0));
+        return;
+    }
+    if (is_for_others(number)) { // the whole row fades
+        *back = selected ? SELECTED : BACK;
+        *ink = selected ? WHITE : INK;
         return;
     }
     *back = selected ? SELECTED : number % 2 == 1 ? STRIPE : PANEL;
@@ -599,16 +644,19 @@ static void draw_row(int number, const Layout *l, RECT clip) {
     draw_picture(row->disabled ? &app.pictures.unchecked : &app.pictures.checked, EDGE + 18 - app.left, y + 7);
     for (int i = 0; i < CELLS; i++) {
         int x = column_x(i);
-        const char *text = SHOWN[i] == TTS ? app.rows.items[number].voice : row->cells.at[SHOWN[i]];
-        draw_text(text, rect(x + 4, y, x + app.widths[i] - 4, y + ROW), FONT_TEXT, ink, DT_LEFT);
+        draw_text(cell_text(number, SHOWN[i]), rect(x + 4, y, x + app.widths[i] - 4, y + ROW), FONT_TEXT, ink, DT_LEFT);
     }
-    bool plays = app.playing == row->line;
-    draw_icon(plays ? 10 : 9, plays ? 3 : 0, column_x(1) - PLAY_WIDTH / 2, y + ROW / 2);
+    bool plays = app.playing == row->line, other = is_for_others(number);
+    if (!plays) draw_icon(9, 0, column_x(1) - PLAY_WIDTH / 2, y + ROW / 2);
+    if (other) fade(rect(body.left, y, body.right, y + ROW), back, OTHERS);
+    if (plays) draw_icon(10, 3, column_x(1) - PLAY_WIDTH / 2, y + ROW / 2);
     set_clip(overlap(clip, icons));
     fill(rect(icons.left, y, icons.right, y + ROW), back);
     bool red = same_hit(app.hover, (Hit){HIT_ICON, DELETE_ICON, number});
     draw_icon(1, 0, icons.left + ICON_X[DUPLICATE_ICON], y + ROW / 2);
-    draw_icon(2, red ? 3 : 0, icons.left + ICON_X[DELETE_ICON], y + ROW / 2);
+    if (!red) draw_icon(2, 0, icons.left + ICON_X[DELETE_ICON], y + ROW / 2);
+    if (other) fade(rect(icons.left, y, icons.right, y + ROW), back, OTHERS);
+    if (red) draw_icon(2, 3, icons.left + ICON_X[DELETE_ICON], y + ROW / 2);
 }
 
 /// Border and arrows of the open cell.
@@ -840,7 +888,7 @@ static void open_cell(int column) {
     int x = column_x(column), hidden = max(x + app.widths[column] - body.right, 0);
     scroll(app.top, app.left + min(hidden, x - body.left));
 
-    const char *text = kind == TTS ? app.rows.items[row].voice : app.file.rows.items[row].cells.at[kind];
+    const char *text = cell_text(row, kind);
     write_field(app.cell_edit, !*text && kind == COUNT ? "1" : text);
     app.editor_line = app.selected;
     app.editor_column = column;
@@ -887,7 +935,7 @@ static void play_row(int number) {
     } else if (!read_cells(row->cells.at, &app.voices, &rule)) {
         show_status(RED, "Can not play this rule");
     } else {
-        Play play = {.sound = rule.sound, .speed = rule.speed, .count = 1};
+        Play play = {.sound = rule.sound, .speed = rule.speed, .count = 1, .volume = rule.volume};
         set_text(play.text, rule.text);
         char id[VOICE_NAME];
         file_voice(&app.file, id, sizeof id);
@@ -1041,7 +1089,17 @@ static bool finish_edit(void) {
     char *field = read_field(app.cell_edit), *text = trim(field);
     if (kind == TTS) cut_voice_id(text);
     if (kind == COUNT && same(text, "1")) *text = 0; // empty = 1
-    char *cells[CELLS] = {"text", "", "", "", "", "", ""};
+    if (kind == SIDE || kind == ROLE) {
+        lower(text);
+        if (same(text, "common")) *text = 0;
+    }
+    char percent[20];
+    if (kind == VOLUME && strlen(text) < sizeof percent - 1) {
+        set_text(percent, text);
+        clean_percent(percent);
+        text = percent;
+    }
+    char *cells[CELLS] = {"text", "", "", "", "", "", "", "", "", ""};
     if (*text) cells[kind] = text;
     Rule rule;
     bool good = !strchr(text, '|') && !strstr(text, "/*") && !starts_with(text, "//")
@@ -1175,14 +1233,16 @@ static void open_list(ListOf owner, Lines items, const char *marked, int most) {
     close_list();
     lines_free(&app.items);
     app.items = items;
-    RECT field = owner == LIST_HERO ? HERO_AREA : owner == LIST_VOICE ? VOICE_AREA : editor_area();
+    RECT field = owner == LIST_HERO ? HERO_AREA : owner == LIST_TEAM ? TEAM_AREA : owner == LIST_ROLE ? ROLE_AREA
+        : owner == LIST_VOICE ? voice_area() : editor_area();
     int above = field.top - 4, below = app.height - 4 - field.bottom;
     int wanted = min(items.count, most) * LIST_ROW;
     bool up = wanted > below && above > below;
     int height = min(wanted, (up ? above : below) / LIST_ROW * LIST_ROW);
     if (height <= 0) return;
     int y = up ? field.top - 1 - height : field.bottom + 1;
-    RECT area = rect(field.left + 1, y, max(field.right, field.left + 120) - 1, y + height);
+    int least = owner == LIST_VOICE ? 255 : 120; // width
+    RECT area = rect(field.left + 1, y, max(field.right, field.left + least) - 1, y + height);
     SendMessageW(app.list, WM_SETREDRAW, FALSE, 0);
     SendMessageW(app.list, LB_RESETCONTENT, 0, 0);
     int place = 0;
@@ -1213,6 +1273,12 @@ static void toggle_list(ListOf owner) {
     if (owner == LIST_HERO) {
         items = hero_list();
         set_text(marked, app.chosen);
+    } else if (owner == LIST_TEAM) {
+        items = lines_split("radiant\ndire");
+        set_text(marked, team_name(app.team));
+    } else if (owner == LIST_ROLE) {
+        for (int i = 0; i < count_of(ROLES); i++) lines_add(&items, ROLES[i]);
+        set_text(marked, app.role);
     } else if (owner == LIST_VOICE) {
         char voice[VOICE_NAME];
         file_voice(&app.file, voice, sizeof voice);
@@ -1221,6 +1287,12 @@ static void toggle_list(ListOf owner) {
     } else {
         switch (editor_kind()) {
             case TEXT_CELL: lines_add(&items, "[beep]"); lines_add(&items, "[ping]"); break;
+            case SIDE: items = lines_split("common\nradiant\ndire"); break;
+            case ROLE:
+                lines_add(&items, "common");
+                for (int i = 0; i < count_of(ROLES); i++) lines_add(&items, ROLES[i]);
+                break;
+            case VOLUME: items = lines_split("100%\n90%\n80%\n70%\n60%\n50%\n40%\n30%\n20%\n10%"); break;
             case END: lines_add(&items, "inf"); break;
             case SPEED: items = lines_split("\nx1.5\nx2\nx3"); break;
             case TTS: lines_add(&items, ""); add_voice_names(&items, &app.voices); break;
@@ -1238,6 +1310,35 @@ static void move_in_list(int step) {
     SendMessageW(app.list, LB_SETCURSEL, clamp(place, 0, max(app.items.count, 1) - 1), 0);
 }
 
+/// Rules of the other team do not play. Works at once, also with unsaved changes, and is remembered for the next
+/// start.
+static void choose_team(Side team) {
+    if (team == app.team) return;
+    app.team = team;
+    lock();
+    state.engine.team = team;
+    unlock();
+    char path[PATH_SIZE + 20];
+    snprintf(path, sizeof path, "%s/last_team.txt", root);
+    if (!write_file(path, team_name(team))) print("Team ERROR: %s\n", last_error());
+    redraw(rect(0, BANNER, app.width, TOP));
+    redraw_table();
+}
+
+/// The same for the role: rules of other roles do not play. `role` is one of ROLES.
+static void choose_role(const char *role) {
+    if (same(role, app.role)) return;
+    app.role = role;
+    lock();
+    state.engine.role = role;
+    unlock();
+    char path[PATH_SIZE + 20];
+    snprintf(path, sizeof path, "%s/last_role.txt", root);
+    if (!write_file(path, role)) print("Role ERROR: %s\n", last_error());
+    redraw(rect(0, BANNER, app.width, TOP));
+    redraw_table();
+}
+
 /// Take the marked item of the open list.
 static void choose_item(void) {
     ListOf owner = app.opened;
@@ -1251,6 +1352,10 @@ static void choose_item(void) {
         Next next = {.kind = GO_TO_HERO};
         set_text(next.hero, item);
         if (!same(item, app.chosen)) leave(&next);
+    } else if (owner == LIST_TEAM) {
+        choose_team(same(item, "dire") ? DIRE : RADIANT);
+    } else if (owner == LIST_ROLE) {
+        choose_role(ROLES[place]);
     } else if (owner == LIST_VOICE) {
         cut_voice_id(item);
         if (!start_change()) return;
@@ -1280,7 +1385,7 @@ static void search_hero(void) {
 
 /// Tab goes through all parts of the window.
 static void next_focus(void) {
-    int all[FOCUS_BUTTON + BUTTONS] = {FOCUS_HERO, FOCUS_VOICE}, count = 2;
+    int all[FOCUS_BUTTON + BUTTONS] = {FOCUS_HERO, FOCUS_TEAM, FOCUS_ROLE, FOCUS_VOICE}, count = 4;
     for (int i = 0; i < BUTTONS; i++) if (is_enabled(i)) all[count++] = FOCUS_BUTTON + i;
     all[count++] = FOCUS_TABLE;
     int place = count - 1;
@@ -1541,6 +1646,7 @@ static void mouse_down(int x, int y) {
         return;
     }
     bool own_list = (hit.kind == HIT_HERO && app.opened == LIST_HERO)
+        || (hit.kind == HIT_TEAM && app.opened == LIST_TEAM) || (hit.kind == HIT_ROLE && app.opened == LIST_ROLE)
         || (hit.kind == HIT_VOICE && app.opened == LIST_VOICE);
     if (!own_list) close_list();
     bool on_row = hit.kind == HIT_CHECK || hit.kind == HIT_CELL || hit.kind == HIT_ICON;
@@ -1569,6 +1675,14 @@ static void mouse_down(int x, int y) {
         case HIT_HERO:
             focus_on(FOCUS_HERO);
             toggle_list(LIST_HERO);
+            break;
+        case HIT_TEAM:
+            focus_on(FOCUS_TEAM);
+            toggle_list(LIST_TEAM);
+            break;
+        case HIT_ROLE:
+            focus_on(FOCUS_ROLE);
+            toggle_list(LIST_ROLE);
             break;
         case HIT_VOICE:
             focus_on(FOCUS_VOICE);
@@ -1696,6 +1810,10 @@ static void window_key(WPARAM key) {
     bool enter = key == VK_RETURN || key == VK_SPACE;
     if (key == VK_TAB) {
         next_focus();
+    } else if (app.focus == FOCUS_TEAM) {
+        if (enter || key == VK_DOWN) toggle_list(LIST_TEAM);
+    } else if (app.focus == FOCUS_ROLE) {
+        if (enter || key == VK_DOWN) toggle_list(LIST_ROLE);
     } else if (app.focus == FOCUS_VOICE) {
         if (enter || key == VK_DOWN) toggle_list(LIST_VOICE);
     } else if (app.focus >= FOCUS_BUTTON) {
@@ -1848,7 +1966,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM a, LPARAM 
         // these can come while the app works
         case WM_DESTROY: PostQuitMessage(0); return 0;
         case WM_ERASEBKGND: return 1;
-        case WM_GETMINMAXINFO: ((MINMAXINFO *)b)->ptMinTrackSize = window_size(980, 380); return 0;
+        case WM_GETMINMAXINFO: ((MINMAXINFO *)b)->ptMinTrackSize = window_size(1138, 380); return 0;
         case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX:
             SetTextColor((HDC)a, windows_color(INK));
             SetBkColor((HDC)a, windows_color(PANEL));
@@ -1922,7 +2040,7 @@ static void make_window(void) {
     RegisterClassW(&kind);
     load_fonts();
     app.brush = CreateSolidBrush(windows_color(PANEL));
-    POINT size = window_size(1180, 640);
+    POINT size = window_size(1382, 640);
     app.window = CreateWindowExW(0, kind.lpszClassName, L"Dota 2 reminders", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, size.x, size.y, NULL, NULL, instance, NULL);
     SendMessageW(app.window, WM_SETICON, ICON_SMALL,
@@ -1958,8 +2076,8 @@ static void load_pictures(void) {
     app.pictures.mixed = read_picture(MIXED, sizeof MIXED);
 }
 
-/// The hero of the last time.
-static void load_last_hero(void) {
+/// The hero, the team and the role of the last time.
+static void load_last_choice(void) {
     char path[PATH_SIZE + 20];
     snprintf(path, sizeof path, "%s/last_hero.txt", root);
     char *text = read_file(path);
@@ -1968,7 +2086,18 @@ static void load_last_hero(void) {
     set_text(app.chosen, known ? trim(text) : "Default");
     lines_free(&heroes);
     free(text);
+    snprintf(path, sizeof path, "%s/last_team.txt", root);
+    text = read_file(path);
+    app.team = text && same(trim(text), "dire") ? DIRE : RADIANT;
+    free(text);
+    snprintf(path, sizeof path, "%s/last_role.txt", root);
+    text = read_file(path);
+    app.role = ROLES[0];
+    for (int i = 0; text && i < count_of(ROLES); i++) if (same(trim(text), ROLES[i])) app.role = ROLES[i];
+    free(text);
     lock();
+    state.engine.team = app.team;
+    state.engine.role = app.role;
     hero_id(app.chosen, state.engine.hero, sizeof state.engine.hero);
     unlock();
     write_field(app.hero_edit, app.chosen);
@@ -1978,7 +2107,7 @@ static void load_last_hero(void) {
 static void run_window(void) {
     make_window();
     load_pictures();
-    load_last_hero();
+    load_last_choice();
     memcpy(app.widths, WIDTHS, sizeof WIDTHS);
     clock_text(false, 0, app.clock, sizeof app.clock);
     RECT size;

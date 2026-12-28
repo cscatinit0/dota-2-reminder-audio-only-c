@@ -44,7 +44,7 @@ static void read_rows(ReminderFile *f) {
         if (starts_with(line, "//")) {
             // a comment, or a disabled row if it has all the cells
             line = trim(line + 2);
-            if (count_letter(line, '|') >= CELLS - 1 && !is_header(line)) {
+            if (count_letter(line, '|') >= OLD_CELLS - 1 && !is_header(line)) {
                 push(&f->rows, (FileRow){i, split_row(line), true});
             }
         } else if (is_header(line)) {
@@ -102,12 +102,35 @@ static void set_file_voice(ReminderFile *f, const char *voice) {
     read_rows(f);
 }
 
-/// Text of one row. Same column widths as the header line. Give it back with `free`.
+/// The first 7 cells are always there, side, volume and role only if they or a later one are not empty.
+static int used_cells(const char *const cells[CELLS]) {
+    for (int i = CELLS; i > OLD_CELLS; i--) if (*cells[i - 1]) return i;
+    return OLD_CELLS;
+}
+
+/// Older files have no side, volume and role: write the names of these columns in the header line.
+static void name_columns(ReminderFile *f, int wanted) {
+    if (f->header < 0) return;
+    const char *old = f->lines.items[f->header];
+    int count = count_letter(old, '|');
+    size_t size = strlen(old);
+    while (size > 0 && is_space(old[size - 1])) size--;
+    if (count < OLD_CELLS || count >= wanted || old[size - 1] != '|') return;
+    Text line = {};
+    add_part(&line, old, size);
+    static const char *const NAMES[] = {" side    |", " volume |", " role         |"};
+    for (int i = count; i < wanted; i++) add_text(&line, NAMES[i - OLD_CELLS]);
+    set_line(f, f->header, line.data);
+}
+
+/// Text of one row. Same column widths as the header line. Side, volume and role are only there if the row or the header
+/// line has them, so older files stay as they are. Give it back with `free`.
 static char *make_line(const ReminderFile *f, const char *const cells[CELLS], bool disabled) {
     const char *header = f->header >= 0 ? f->lines.items[f->header] : HEADER_LINE;
+    int count = min(max(count_letter(header, '|'), used_cells(cells)), CELLS);
     Text line = {};
     add_text(&line, disabled ? "//" : "");
-    for (int i = 0; i < CELLS; i++) {
+    for (int i = 0; i < count; i++) {
         size_t size = strcspn(header, "|");
         int width = letters(header, size) - 1; // without the space before |
         header += size + (header[size] == '|');
@@ -126,7 +149,7 @@ static int file_end(const ReminderFile *f) {
 
 /// New row without text at this line. It is disabled, the app can not play it.
 static void add_row(ReminderFile *f, int number) {
-    lines_insert(&f->lines, number, make_line(f, (const char *[]){"", "00:00", "inf", "", "", "", ""}, true));
+    lines_insert(&f->lines, number, make_line(f, (const char *[]){"", "00:00", "inf", "", "", "", "", "", "", ""}, true));
     read_rows(f);
 }
 
@@ -137,6 +160,7 @@ static void edit_cell(ReminderFile *f, int number, int column, const char *text)
     const FileRow *row = &f->rows.items[place];
     const char *cells[CELLS];
     for (int i = 0; i < CELLS; i++) cells[i] = i == column ? text : row->cells.at[i];
+    name_columns(f, used_cells(cells));
     bool off = !*cells[TEXT_CELL] || (row->disabled && *row->cells.at[TEXT_CELL]);
     set_line(f, number, make_line(f, cells, off));
     read_rows(f);
@@ -155,7 +179,7 @@ static void toggle_place(ReminderFile *f, int place) {
     char *old = copy_text(f->lines.items[row->line]);
     const char *line = trim(old);
     char *full = NULL;
-    if (count_letter(line, '|') < CELLS - 1) {
+    if (count_letter(line, '|') < OLD_CELLS - 1) {
         // a short row needs all cells, or it looks like a comment
         line = full = make_line(f, (const char *const *)row->cells.at, false);
     }

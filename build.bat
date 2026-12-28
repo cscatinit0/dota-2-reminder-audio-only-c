@@ -8,12 +8,12 @@ rem Icon, and the name that Windows shows
 set "RES=%TEMP%\Dota2Reminder_build"
 (
     echo 1 ICON "icon.ico"
-    echo 1 VERSIONINFO FILEVERSION 1,0,0,0 PRODUCTVERSION 1,0,0,0 FILETYPE 1
+    echo 1 VERSIONINFO FILEVERSION 1,1,0,0 PRODUCTVERSION 1,1,0,0 FILETYPE 1
     echo { BLOCK "StringFileInfo" { BLOCK "040904b0" {
     echo VALUE "FileDescription", "Dota 2 audio reminder"
     echo VALUE "ProductName", "Dota2Reminder"
-    echo VALUE "FileVersion", "1.0.0"
-    echo VALUE "ProductVersion", "1.0.0"
+    echo VALUE "FileVersion", "1.1.0"
+    echo VALUE "ProductVersion", "1.1.0"
     echo } } BLOCK "VarFileInfo" { VALUE "Translation", 0x409, 1200 } }
 ) > "%RES%.rc"
 "%CLANG%llvm-rc.exe" /I . /FO "%RES%.res" "%RES%.rc" || (echo Can not read icon.ico. & pause & exit /b 1)

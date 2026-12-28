@@ -152,6 +152,7 @@ static void test_rules(void) {
     static const char *const BAD[] = {
         "text", " | 00:00", "[boop] | 00:00", "a | 5", "a | | | -1:00", "a | | | | x0", "a | | | | nan",
         "a | | | | 0x10", "a | | | | x100", "a | | | | | 0", "a | | | | | 21", "a | | | | | | 999999",
+        "a | | | | | | | top", "a | | | | | | | | 101", "a | | | | | | | | x%",
     };
     for (int i = 0; i < count_of(BAD); i++) check(!read_rule(BAD[i], &voices, &rule));
     char text[RULE_TEXT + 10];
@@ -159,6 +160,36 @@ static void test_rules(void) {
     strcpy(text + RULE_TEXT, "|");
     check(!read_rule(text, &NO_VOICES, &rule)); // too long
     check(read_rule(text + 1, &NO_VOICES, &rule));
+}
+
+static bool cell_is(const char *line, int column, const char *wanted) {
+    Cells cells = split_row(line);
+    bool good = same(cells.at[column], wanted);
+    free(cells.buffer);
+    return good;
+}
+
+static void test_side_and_volume(void) {
+    Rule rule;
+    check(read_rule("a | | | | | | | Dire |", &NO_VOICES, &rule) && rule.side == DIRE);
+    check(is_for(&rule, DIRE, "support") && !is_for(&rule, RADIANT, "support"));
+    check(read_rule("a | 00:10", &NO_VOICES, &rule) && rule.volume == 100);
+    check(is_for(&rule, RADIANT, "support") && is_for(&rule, DIRE, "mid lane") && same(rule.role, ""));
+    check(read_rule("a | | | | | | | | 50 |", &NO_VOICES, &rule) && rule.volume == 50);
+    check(cell_is("a | | | | | | | Common |", SIDE, ""));
+    check(cell_is("a | | | | | | | | 50", VOLUME, "50%"));
+    check(cell_is("a||||||||5", VOLUME, "5%"));
+    check(cell_is("a | | | | | | | | 100 %", VOLUME, ""));
+}
+
+static void test_role(void) {
+    Rule rule;
+    check(read_rule("a | | | | | | | dire | | Mid Lane |", &NO_VOICES, &rule) && same(rule.role, "mid lane"));
+    check(is_for(&rule, DIRE, "mid lane"));
+    check(!is_for(&rule, DIRE, "support") && !is_for(&rule, RADIANT, "mid lane"));
+    check(!read_rule("a | | | | | | | | | jungle", &NO_VOICES, &rule));
+    check(cell_is("a | | | | | | | | | COMMON |", ROLE, ""));
+    check(cell_is("a||||||||5|mid lane", VOLUME, "5%") && cell_is("a||||||||5|mid lane", ROLE, "mid lane"));
 }
 
 static void test_ended(void) {
@@ -211,6 +242,30 @@ static void test_match(void) {
     check(match_plays(&e, 30, 32, "7", "30 default reminders ready.\n"));
     e.in_match = false;
     check(match_plays(&e, 30, 32, "8", "30 default reminders ready.\n30 [beep]\n30 b\n"));
+    close_engine(&e);
+}
+
+static void test_team(void) {
+    Engine e = engine_with("a | 00:10 | | | | | | | 40%\nr | 00:10 | | | | | | radiant\nd | 00:10 | | | | | | dire");
+    check(send_clock(&e, 5, "1", 0.0, "default reminders ready."));
+    Plays list = count_seconds(&e, 5.5);
+    check(list.count == 2 && list.items[0].volume == 40 && list.items[1].volume == 100);
+    check(plays(list, "a, r"));
+    e.team = DIRE; // during the match, the rule can be a bit late
+    check(plays(count_seconds(&e, 6.5), "d"));
+    check(plays(count_seconds(&e, 7.5), ""));
+    close_engine(&e);
+}
+
+static void test_role_plays(void) {
+    Engine e = engine_with("a | 00:10\nh | 00:10 | | | | | | | | hard support\nm | 00:10 | | | | | | | | mid lane\n"
+        "d | 00:10 | | | | | | dire | | mid lane");
+    check(send_clock(&e, 5, "1", 0.0, "default reminders ready."));
+    check(plays(count_seconds(&e, 5.5), "a, h"));
+    e.role = "mid lane";
+    check(plays(count_seconds(&e, 6.5), "m"));
+    e.team = DIRE; // a rule with both needs both
+    check(plays(count_seconds(&e, 7.5), "d"));
     close_engine(&e);
 }
 
@@ -344,6 +399,33 @@ static void test_keeps_lines(void) {
     free_file(&file);
 }
 
+static void test_new_columns(void) {
+    ReminderFile file = parse_file("a.txt", FILE_TEXT);
+    edit_cell(&file, 7, SIDE, "dire");
+    char **lines = file.lines.items;
+    check(same(lines[4], "reminder | start | end   | interval | reading speed | count | voice | side    |"));
+    check(same(lines[7], "last     | 00:20 | inf   |          |               |       |       | dire    |"));
+    check(same(lines[5], "[beep]   | 00:00 | inf"));
+    toggle_row(&file, 7);
+    check(count_disabled(&file) == 2 && same(file.rows.items[2].cells.at[SIDE], "dire"));
+    edit_cell(&file, 7, SIDE, "");
+    check(same(file.lines.items[7], "//last     | 00:20 | inf   |          |               |       |       |         |"));
+    free_file(&file);
+
+    file = parse_file("a.txt", FILE_TEXT);
+    edit_cell(&file, 7, VOLUME, "50%");
+    check(ends_with(file.lines.items[4], "| voice | side    | volume |"));
+    check(ends_with(file.lines.items[7], "|       |         | 50%    |"));
+    free_file(&file);
+
+    file = parse_file("a.txt", FILE_TEXT);
+    edit_cell(&file, 7, ROLE, "hard support");
+    check(ends_with(file.lines.items[4], "| voice | side    | volume | role         |"));
+    check(ends_with(file.lines.items[7], "|       |         |        | hard support |"));
+    check(same(file.rows.items[2].cells.at[ROLE], "hard support"));
+    free_file(&file);
+}
+
 static void test_edits_rows(void) {
     ReminderFile file = parse_file("a.txt", FILE_TEXT);
     toggle_row(&file, 5);
@@ -445,17 +527,19 @@ static void test_pictures(void) {
 
 static void test_sounds(void) {
     size_t size;
-    unsigned char *wav = make_sound(800.0, 0.25, 2, 100, &size);
+    unsigned char *wav = make_sound(800.0, 0.25, 2, 0.5, &size);
     const short *samples = (const short *)(wav + 44);
     int loudest = 0;
     for (int i = 0; i < 5000; i++) loudest = max(loudest, samples[i]);
     check(size == 44 + (11025 + 3528) * 2 * 2 && samples[0] == 0 && loudest > 16000 && loudest < 16400);
     free(wav);
-    wav = make_sound(800.0, 0.25, 1, 0, &size);
+    wav = make_sound(800.0, 0.25, 1, 0.0, &size);
     int noise = 0;
     for (size_t i = 44; i < size; i++) noise += wav[i];
     check(noise == 0);
     free(wav);
+    check(loudness(100) == 1.0 && loudness(0) == 0.0 && fabs(loudness(20) - 0.1) < 0.001);
+    check(part_of(33, 100) == 33 && part_of(80, 50) == 40 && part_of(1, 10) == 1 && part_of(50, 0) == 0);
     check(speech_rate(1.0) == 0 && speech_rate(3.0) == 10 && speech_rate(99.0) == 10 && speech_rate(0.5) == -6);
 }
 
@@ -549,10 +633,14 @@ int main(void) {
 
     test_times();
     test_rules();
+    test_side_and_volume();
+    test_role();
     test_ended();
     test_other_lines();
     test_json();
     test_match();
+    test_team();
+    test_role_plays();
     test_counts_alone();
     test_pause();
     test_late();
@@ -561,6 +649,7 @@ int main(void) {
     test_exact_clock();
     test_countdown();
     test_keeps_lines();
+    test_new_columns();
     test_edits_rows();
     test_names();
     test_scrollbars();

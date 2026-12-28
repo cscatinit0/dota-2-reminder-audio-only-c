@@ -3,7 +3,9 @@
 #include "engine.c"
 #include "voices.c"
 
-constexpr double BEEP_VOLUME = 0.5; // 0 to 1, at volume 100
+// 0 to 1, at volume 100: as loud as the voices of Windows (-18 LUFS). High tones sound louder, so ping is smaller
+constexpr double BEEP_VOLUME = 0.19;
+constexpr double PING_VOLUME = 0.15;
 constexpr int SOUND_RATE = 44100;
 
 typedef enum { SEARCH_NONE, SEARCH_GOOD, SEARCH_BAD } Search;
@@ -58,6 +60,11 @@ static int get_volume(void) {
     return volume;
 }
 
+/// Volume of a rule: `percent` of the volume of the app. Never 0 by rounding.
+static int part_of(int volume, int percent) {
+    return volume <= 0 || percent <= 0 ? 0 : max((volume * percent + 50) / 100, 1);
+}
+
 static int saved_volume(void) {
     char path[PATH_SIZE + 20];
     snprintf(path, sizeof path, "%s/volume.txt", root);
@@ -80,8 +87,11 @@ static void start_state(void) {
 
 // -------------------------------------------------------------------- beeps
 
-/// A small wav sound in memory: count beeps with short pauses. Give it back with `free`.
-static unsigned char *make_sound(double tone, double seconds, int count, int volume, size_t *size) {
+/// Volume 0 to 100 -> 0 to 1. Speech of Windows gets 0.25 dB quieter with each step, so the sounds must do the same.
+static double loudness(int volume) { return volume <= 0 ? 0.0 : pow(10.0, (volume - 100) * 0.25 / 20.0); }
+
+/// A small wav sound in memory: count beeps with short pauses. `volume` is 0 to 1. Give it back with `free`.
+static unsigned char *make_sound(double tone, double seconds, int count, double volume, size_t *size) {
     struct {
         char riff[4]; DWORD rest; char wave[8]; DWORD format_size; WORD format, channels;
         DWORD rate, bytes_per_second; WORD bytes, bits; char data[4]; DWORD data_size;
@@ -91,7 +101,7 @@ static unsigned char *make_sound(double tone, double seconds, int count, int vol
         .bits = 16, .data = {'d', 'a', 't', 'a'},
     };
     static_assert(sizeof head == 44);
-    double loud = BEEP_VOLUME * volume / 100.0 * 32767.0;
+    double loud = volume * 32767.0;
     int length = (int)(SOUND_RATE * seconds), pause = (int)(SOUND_RATE * 0.08);
     head.data_size = (length + pause) * 2 * count;
     head.rest = 36 + head.data_size;
@@ -106,13 +116,15 @@ static unsigned char *make_sound(double tone, double seconds, int count, int vol
     return wav;
 }
 
-static void play_sound(Sound sound, int count, int preview) {
+static void play_sound(const Play *play) {
     WaitForSingleObject(one_sound, INFINITE);
-    for (int i = 0; i < count && !is_stopped(preview); i++) {
+    for (int i = 0; i < play->count && !is_stopped(play->preview); i++) {
         if (i > 0) Sleep(200);
         size_t size;
-        unsigned char *wav = sound == BEEP
-            ? make_sound(800.0, 0.25, 1, get_volume(), &size) : make_sound(1500.0, 0.15, 3, get_volume(), &size);
+        double loud = loudness(part_of(get_volume(), play->volume));
+        unsigned char *wav = play->sound == BEEP
+            ? make_sound(800.0, 0.25, 1, BEEP_VOLUME * loud, &size)
+            : make_sound(1500.0, 0.15, 3, PING_VOLUME * loud, &size);
         // it returns after the sound
         if (!PlaySoundW((const wchar_t *)wav, NULL, SND_MEMORY | SND_NODEFAULT | SND_SYNC)) print("Sound ERROR\n");
         free(wav);
@@ -145,7 +157,8 @@ static void close_speaker(void) {
 }
 
 /// Returns when the text was spoken, or it must stop. Return false after an error.
-static bool speak_once(const wchar_t *text, const char *voice, double speed, int preview) {
+static bool speak_once(const wchar_t *text, const Play *play) {
+    const char *voice = play->voice;
     if (!speaker || !same(voice, speaker_voice)) {
         close_speaker();
         speaker = new_speaker(); // starts with the default voice of Windows
@@ -153,12 +166,12 @@ static bool speak_once(const wchar_t *text, const char *voice, double speed, int
         set_text(speaker_voice, set_voice(voice) ? voice : "?"); // look for it again next time
     }
     if (FAILED(ISpVoice_SetOutput(speaker, NULL, TRUE))) return false; // default device, it can change any time
-    if (FAILED(ISpVoice_SetRate(speaker, speech_rate(speed)))) return false;
-    if (FAILED(ISpVoice_SetVolume(speaker, (USHORT)get_volume()))) return false;
+    if (FAILED(ISpVoice_SetRate(speaker, speech_rate(play->speed)))) return false;
+    if (FAILED(ISpVoice_SetVolume(speaker, (USHORT)part_of(get_volume(), play->volume)))) return false;
     if (FAILED(ISpVoice_Speak(speaker, text, SPF_ASYNC | SPF_IS_NOT_XML, NULL))) return false;
     HRESULT result;
     while ((result = ISpVoice_WaitUntilDone(speaker, 100)) == S_FALSE) {
-        if (is_stopped(preview)) return SUCCEEDED(ISpVoice_Speak(speaker, NULL, SPF_PURGEBEFORESPEAK, NULL));
+        if (is_stopped(play->preview)) return SUCCEEDED(ISpVoice_Speak(speaker, NULL, SPF_PURGEBEFORESPEAK, NULL));
     }
     return SUCCEEDED(result);
 }
@@ -168,7 +181,7 @@ static void speak(const Play *play) {
     WaitForSingleObject(one_speech, INFINITE);
     for (int i = 0; i < play->count && !is_stopped(play->preview); i++) {
         print("%s\n", play->text);
-        if (!speak_once(text, play->voice, play->speed, play->preview)) {
+        if (!speak_once(text, play)) {
             print("Speech ERROR\n");
             close_speaker(); // start again with the next text
         }
@@ -185,7 +198,7 @@ static DWORD WINAPI play_thread(void *data) {
     for (int i = 0; i < plays->count; i++) {
         const Play *play = &plays->items[i];
         if (play->sound == SPEECH) speak(play);
-        else play_sound(play->sound, play->count, play->preview);
+        else play_sound(play);
         lock();
         if (state.preview == play->preview) state.preview = 0; // ready, the window shows it
         unlock();
@@ -217,7 +230,7 @@ static void start_preview(Play play) {
 
 static void beep(void) {
     Plays plays = {};
-    push(&plays, (Play){.sound = BEEP, .speed = 1.0, .count = 1});
+    push(&plays, (Play){.sound = BEEP, .speed = 1.0, .count = 1, .volume = 100});
     play_all(plays);
 }
 

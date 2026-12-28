@@ -19,6 +19,7 @@ typedef struct {
     double speed;
     int count;
     char voice[VOICE_NAME];
+    int volume; // percent of the volume of the app
     int preview; // number of this preview, 0 = reminder of the match
 } Play;
 typedef struct { Play *items; int count, room; } Plays;
@@ -42,6 +43,8 @@ typedef struct {
 /// All times are seconds of the PC.
 typedef struct {
     char hero[NAME_SIZE]; // chosen in the window
+    Side team; // chosen in the window, RADIANT or DIRE
+    const char *role; // chosen in the window, one of ROLES
     bool in_match;
     long long clock; // only in a match
     Day day;
@@ -62,7 +65,9 @@ typedef struct {
     double behind_since;
 } Engine;
 
-static Engine new_engine(void) { return (Engine){.hero = "default", .last_match = "0"}; }
+static Engine new_engine(void) {
+    return (Engine){.hero = "default", .team = RADIANT, .role = ROLES[0], .last_match = "0"};
+}
 
 /// File of this hero, or default.txt.
 static FileTime find_file(const char *hero) {
@@ -171,7 +176,7 @@ static bool is_due(Engine *e, const Rule *rule, long long time, long long clock)
 /// What to play now, in the order of the file.
 static Plays play_due(Engine *e, long long clock, const char *say) {
     Plays plays = {};
-    Play first = {.speed = 1.0, .count = 1};
+    Play first = {.speed = 1.0, .count = 1, .volume = 100};
     set_text(first.voice, e->voice);
     set_text(first.text, say);
     if (is_due(e, NULL, 0, clock)) {
@@ -181,12 +186,12 @@ static Plays play_due(Engine *e, long long clock, const char *say) {
     if (*first.text) push(&plays, first);
     for (int i = 0; i < e->rules.count; i++) {
         const Rule *rule = &e->rules.items[i];
-        if (clock < rule->start) continue;
+        if (clock < rule->start || !is_for(rule, e->team, e->role)) continue;
         long long number = rule->interval > 0 ? (clock - rule->start) / rule->interval : 0;
         long long due = rule->start + number * rule->interval;
         if (due > rule->end || !is_due(e, rule, due, clock)) continue;
         if (rule->sound != SPEECH && clock - due > 2) continue; // late beep is wrong beep
-        Play play = {.sound = rule->sound, .speed = rule->speed, .count = rule->count};
+        Play play = {.sound = rule->sound, .speed = rule->speed, .count = rule->count, .volume = rule->volume};
         set_text(play.text, rule->text);
         set_text(play.voice, *rule->voice ? rule->voice : e->voice);
         push(&plays, play);

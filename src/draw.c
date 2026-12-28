@@ -148,6 +148,15 @@ static void fill(RECT wanted, Color color) {
     }
 }
 
+/// Bring everything in this area closer to one color. part 0 = no change, 1 = only this color.
+static void fade(RECT wanted, Color color, double part) {
+    RECT area = overlap(wanted, canvas.clip);
+    for (int y = area.top; y < area.bottom; y++) {
+        Color *row = pixel_row(y);
+        for (int x = area.left; x < area.right; x++) row[x] = mix(row[x], color, part);
+    }
+}
+
 /// Border of 1 pixel.
 static void draw_frame(RECT area, Color color) {
     fill(rect(area.left, area.top, area.right, area.top + 1), color);

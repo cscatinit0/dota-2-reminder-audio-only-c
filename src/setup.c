@@ -91,7 +91,7 @@ static void set_autostart(void) {
         DWORD size = ExpandEnvironmentStringsW(path, full, PATH_SIZE);
         if (size > 0 && size <= PATH_SIZE) DeleteFileW(full);
     }
-    print("Start with Windows? y/n: ");
+    print("Start with Windows? y/N (Enter = no): ");
     char answer[100] = "";
     DWORD size = 0;
     ReadFile(GetStdHandle(STD_INPUT_HANDLE), answer, sizeof answer - 1, &size, NULL);
