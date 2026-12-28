@@ -459,6 +459,18 @@ static void test_sounds(void) {
     check(speech_rate(1.0) == 0 && speech_rate(3.0) == 10 && speech_rate(99.0) == 10 && speech_rate(0.5) == -6);
 }
 
+static void test_preview(void) {
+    state.preview = 0;
+    check(!is_stopped(0) && is_stopped(1));
+    state.preview = 2; // the user clicked on another one
+    check(!is_stopped(0) && is_stopped(1) && !is_stopped(2));
+    state.muted = true;
+    check(is_stopped(0) && is_stopped(2));
+    state.muted = false;
+    stop_preview();
+    check(is_stopped(2));
+}
+
 static void test_voice_table(void) {
     Voices old = parse_options("id | voice\n2 | Zira | en-US\n5 | David");
     VoiceRows rows = {};
@@ -555,6 +567,7 @@ int main(void) {
     test_hero_list();
     test_pictures();
     test_sounds();
+    test_preview();
     test_voice_table();
     test_requests();
     test_prepare();

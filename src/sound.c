@@ -15,6 +15,8 @@ static struct {
     bool muted;
     int volume; // 0 to 100
     Search found; // result of the search for voices, the window takes it out
+    int preview; // number of the rule that plays because the user clicked on Play, 0 = none
+    int last_preview;
 } state;
 
 static HANDLE news; // event: new data from Dota
@@ -33,6 +35,20 @@ static bool is_muted(void) {
     bool muted = state.muted;
     unlock();
     return muted;
+}
+
+/// True if this must be silent now: muted, or a preview that the user stopped. Reminders of the match have the number 0.
+static bool is_stopped(int preview) {
+    lock();
+    bool stopped = state.muted || (preview && preview != state.preview);
+    unlock();
+    return stopped;
+}
+
+static void stop_preview(void) {
+    lock();
+    state.preview = 0;
+    unlock();
 }
 
 static int get_volume(void) {
@@ -90,9 +106,9 @@ static unsigned char *make_sound(double tone, double seconds, int count, int vol
     return wav;
 }
 
-static void play_sound(Sound sound, int count) {
+static void play_sound(Sound sound, int count, int preview) {
     WaitForSingleObject(one_sound, INFINITE);
-    for (int i = 0; i < count && !is_muted(); i++) {
+    for (int i = 0; i < count && !is_stopped(preview); i++) {
         if (i > 0) Sleep(200);
         size_t size;
         unsigned char *wav = sound == BEEP
@@ -128,8 +144,8 @@ static void close_speaker(void) {
     speaker = NULL;
 }
 
-/// Returns when the text was spoken, or the app is muted. Return false after an error.
-static bool speak_once(const wchar_t *text, const char *voice, double speed) {
+/// Returns when the text was spoken, or it must stop. Return false after an error.
+static bool speak_once(const wchar_t *text, const char *voice, double speed, int preview) {
     if (!speaker || !same(voice, speaker_voice)) {
         close_speaker();
         speaker = new_speaker(); // starts with the default voice of Windows
@@ -142,7 +158,7 @@ static bool speak_once(const wchar_t *text, const char *voice, double speed) {
     if (FAILED(ISpVoice_Speak(speaker, text, SPF_ASYNC | SPF_IS_NOT_XML, NULL))) return false;
     HRESULT result;
     while ((result = ISpVoice_WaitUntilDone(speaker, 100)) == S_FALSE) {
-        if (is_muted()) return SUCCEEDED(ISpVoice_Speak(speaker, NULL, SPF_PURGEBEFORESPEAK, NULL));
+        if (is_stopped(preview)) return SUCCEEDED(ISpVoice_Speak(speaker, NULL, SPF_PURGEBEFORESPEAK, NULL));
     }
     return SUCCEEDED(result);
 }
@@ -150,9 +166,9 @@ static bool speak_once(const wchar_t *text, const char *voice, double speed) {
 static void speak(const Play *play) {
     wchar_t *text = wide(play->text);
     WaitForSingleObject(one_speech, INFINITE);
-    for (int i = 0; i < play->count && !is_muted(); i++) {
+    for (int i = 0; i < play->count && !is_stopped(play->preview); i++) {
         print("%s\n", play->text);
-        if (!speak_once(text, play->voice, play->speed)) {
+        if (!speak_once(text, play->voice, play->speed, play->preview)) {
             print("Speech ERROR\n");
             close_speaker(); // start again with the next text
         }
@@ -169,7 +185,10 @@ static DWORD WINAPI play_thread(void *data) {
     for (int i = 0; i < plays->count; i++) {
         const Play *play = &plays->items[i];
         if (play->sound == SPEECH) speak(play);
-        else play_sound(play->sound, play->count);
+        else play_sound(play->sound, play->count, play->preview);
+        lock();
+        if (state.preview == play->preview) state.preview = 0; // ready, the window shows it
+        unlock();
     }
     drop(plays);
     free(plays);
@@ -184,6 +203,16 @@ static void play_all(Plays plays) {
     if (start_thread(play_thread, own)) return;
     drop(own);
     free(own);
+}
+
+/// Play one rule because the user wants to hear it. Another preview stops.
+static void start_preview(Play play) {
+    lock();
+    play.preview = state.preview = ++state.last_preview;
+    unlock();
+    Plays plays = {};
+    push(&plays, play);
+    play_all(plays);
 }
 
 static void beep(void) {

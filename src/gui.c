@@ -23,10 +23,11 @@ constexpr int BOTTOM = 58; // height below the table
 constexpr int EDGE = 12; // space left and right
 constexpr int ROW = 32;
 constexpr int CHECK_WIDTH = 42;
+constexpr int PLAY_WIDTH = 34; // column of the Play icons, after the first column
 constexpr int ICONS_WIDTH = 74; // Duplicate and Delete beside the table
-enum { DUPLICATE_ICON, DELETE_ICON, ROW_ICONS };
+enum { DUPLICATE_ICON, DELETE_ICON, ROW_ICONS, PLAY_ICON = ROW_ICONS };
 static const int ICON_X[ROW_ICONS] = {20, 54};
-static const char *const ICON_NAMES[ROW_ICONS] = {"Duplicate", "Delete"};
+static const char *const ICON_NAMES[] = {"Duplicate", "Delete", "Play"};
 constexpr int BAR = 12; // scrollbars
 constexpr int ARROW = 17; // width of the arrow in fields with a list
 constexpr int LIST_ROW = 22;
@@ -46,7 +47,7 @@ constexpr int DIGIT_STEP = 24; // from one digit to the next, the light overlaps
 
 /// Columns in the order of the window: number in `COLUMNS`, width, help while a cell is open.
 static const int SHOWN[CELLS] = {TEXT_CELL, START, INTERVAL, END, COUNT, TTS, SPEED};
-static const int WIDTHS[CELLS] = {330, 76, 92, 76, 72, 250, 140};
+static const int WIDTHS[CELLS] = {280, 76, 92, 76, 72, 250, 140};
 static const char *const HELP[CELLS] = {
     "text to speak, or [beep] or [ping] for a sound",
     "first time, mm:ss, empty = 00:00",
@@ -148,6 +149,7 @@ static struct {
     struct { Row *items; int count, room; } rows;
     int selected; // line number, or -1
     struct { Glow *items; int count, room; } glowing;
+    int playing; // line number of the rule that plays because the user clicked on Play, or -1
     int widths[CELLS];
     int top; // first visible row
     int left; // pixels
@@ -170,7 +172,7 @@ static struct {
     POINT planets[PLANETS_COUNT]; // in 1/4 pixels
     bool searching; // for voices
     Question question;
-} app = {.selected = -1, .editor_line = -1, .drop = -1, .focus = FOCUS_TABLE, .busy = true};
+} app = {.selected = -1, .playing = -1, .editor_line = -1, .drop = -1, .focus = FOCUS_TABLE, .busy = true};
 
 // -------------------------------------------------------------------- names
 
@@ -320,7 +322,7 @@ static int columns_width(int count) {
     return sum;
 }
 
-static int table_width(void) { return CHECK_WIDTH + columns_width(CELLS); }
+static int table_width(void) { return CHECK_WIDTH + columns_width(CELLS) + PLAY_WIDTH; }
 
 static Layout get_layout(void) {
     int down = 0, right = 0; // space for the scrollbars
@@ -351,7 +353,9 @@ static Layout get_layout(void) {
 }
 
 /// Left side of a column.
-static int column_x(int column) { return EDGE + 2 + CHECK_WIDTH - app.left + columns_width(column); }
+static int column_x(int column) {
+    return EDGE + 2 + CHECK_WIDTH - app.left + columns_width(column) + (column > 0 ? PLAY_WIDTH : 0);
+}
 
 /// Top of a row. It can be above or below the visible part.
 static int row_y(int row) { return TOP + HEADER + (row - app.top) * ROW; }
@@ -414,6 +418,7 @@ static Hit find_hit(int x, int y) {
     }
     if (row >= app.rows.count) return (Hit){HIT_NOTHING};
     if (x < column_x(0)) return (Hit){HIT_CHECK, 0, row};
+    if (x >= column_x(0) + app.widths[0] && x < column_x(1)) return (Hit){HIT_ICON, PLAY_ICON, row};
     for (int i = 0; i < CELLS; i++) if (x < column_x(i) + app.widths[i]) return (Hit){HIT_CELL, i, row};
     return (Hit){HIT_CELL, -1, row};
 }
@@ -597,6 +602,8 @@ static void draw_row(int number, const Layout *l, RECT clip) {
         const char *text = SHOWN[i] == TTS ? app.rows.items[number].voice : row->cells.at[SHOWN[i]];
         draw_text(text, rect(x + 4, y, x + app.widths[i] - 4, y + ROW), FONT_TEXT, ink, DT_LEFT);
     }
+    bool plays = app.playing == row->line;
+    draw_icon(plays ? 10 : 9, plays ? 3 : 0, column_x(1) - PLAY_WIDTH / 2, y + ROW / 2);
     set_clip(overlap(clip, icons));
     fill(rect(icons.left, y, icons.right, y + ROW), back);
     bool red = same_hit(app.hover, (Hit){HIT_ICON, DELETE_ICON, number});
@@ -845,6 +852,52 @@ static void open_cell(int column) {
     redraw_row(row);
 }
 
+// -------------------------------------------------------------------- play one rule
+
+static const char *icon_name(int row, int icon) {
+    bool plays = icon == PLAY_ICON && row < app.file.rows.count && app.file.rows.items[row].line == app.playing;
+    return plays ? "Stop" : ICON_NAMES[icon];
+}
+
+/// Stop instead of Play on the icon of this line, -1 = none.
+static void show_playing(int line) {
+    if (line == app.playing) return;
+    if (app.playing >= 0) redraw_line(app.playing);
+    if (line >= 0) redraw_line(line);
+    app.playing = line;
+    if (app.hover.kind == HIT_ICON && app.hover.item == PLAY_ICON && !is_editing()) {
+        show_status(DIM, "%s", icon_name(app.hover.row, PLAY_ICON));
+    }
+}
+
+static void stop_playing(void) {
+    stop_preview();
+    show_playing(-1);
+}
+
+/// Read this text now, once, also if the rule is off or not saved. If it plays already: stop it.
+static void play_row(int number) {
+    const FileRow *row = &app.file.rows.items[number];
+    bool stop = app.playing == row->line;
+    stop_playing();
+    if (stop) return;
+    Rule rule;
+    if (is_muted()) {
+        show_status(RED, "MUTED");
+    } else if (!read_cells(row->cells.at, &app.voices, &rule)) {
+        show_status(RED, "Can not play this rule");
+    } else {
+        Play play = {.sound = rule.sound, .speed = rule.speed, .count = 1};
+        set_text(play.text, rule.text);
+        char id[VOICE_NAME];
+        file_voice(&app.file, id, sizeof id);
+        const char *voice = *rule.voice ? rule.voice : read_voice(id, &app.voices);
+        set_text(play.voice, voice ? voice : "");
+        start_preview(play);
+        show_playing(row->line);
+    }
+}
+
 // -------------------------------------------------------------------- file and table
 
 /// Fill the table.
@@ -901,6 +954,7 @@ static void load_file(void) {
     hero_id(app.chosen, hero, sizeof hero);
     FileTime file = find_file(hero);
     if (same(app.file_hero, hero) && same_file(&app.file_time, &file)) return;
+    stop_playing();
     snprintf(path, sizeof path, "%s/reminders/%s.txt", root, hero);
     char *text = read_file(file.path);
     app.has_file = text != NULL;
@@ -923,6 +977,7 @@ static void load_file(void) {
 /// Save and apply. Return false if there is nothing to change.
 static bool start_change(void) {
     if (!app.has_file) return false;
+    stop_playing(); // the line numbers change
     push(&app.undo, lines_copy(&app.file.lines));
     free_versions(&app.redo);
     return true;
@@ -936,6 +991,7 @@ static void go_back(bool redo) {
     }
     Versions *from = redo ? &app.redo : &app.undo, *to = redo ? &app.undo : &app.redo;
     if (!from->count) return;
+    stop_playing();
     push(to, app.file.lines);
     app.file.lines = from->items[--from->count];
     read_rows(&app.file);
@@ -1378,6 +1434,7 @@ static void tick(void) {
     long long clock = state.engine.clock;
     Day day = state.engine.day;
     Search found = state.found;
+    bool previews = state.preview != 0;
     state.found = SEARCH_NONE;
     unlock();
     // look right after the game clock changed, so it is never late
@@ -1385,6 +1442,7 @@ static void tick(void) {
     for (int i = 0; i < fired.count; i++) start_glow(&fired.items[i], time);
     drop(&fired);
     if (found) show_voices(found == SEARCH_GOOD);
+    if (!previews) show_playing(-1);
     if (is_covered()) return;
     move_planets();
     show_clock(in_match, clock, day);
@@ -1415,7 +1473,7 @@ static void point_at(Hit hit) {
     }
     TrackMouseEvent(&(TRACKMOUSEEVENT){sizeof(TRACKMOUSEEVENT), TME_LEAVE, app.window, 0});
     if (is_editing()) return;
-    if (hit.kind == HIT_ICON) show_status(DIM, "%s", ICON_NAMES[hit.item]);
+    if (hit.kind == HIT_ICON) show_status(DIM, "%s", icon_name(hit.row, hit.item));
     else if (old.kind == HIT_ICON) show_status(RED, "");
 }
 
@@ -1523,7 +1581,8 @@ static void mouse_down(int x, int y) {
             break;
         case HIT_CHECK: toggle_rule(); break;
         case HIT_ICON:
-            if (hit.item == DUPLICATE_ICON) duplicate_rule();
+            if (hit.item == PLAY_ICON) play_row(hit.row);
+            else if (hit.item == DUPLICATE_ICON) duplicate_rule();
             else delete_rule();
             break;
         case HIT_VOLUME: case HIT_SCROLL_DOWN: case HIT_SCROLL_RIGHT: mouse_move(x, y); break;

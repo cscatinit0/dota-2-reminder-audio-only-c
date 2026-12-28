@@ -19,6 +19,7 @@ typedef struct {
     double speed;
     int count;
     char voice[VOICE_NAME];
+    int preview; // number of this preview, 0 = reminder of the match
 } Play;
 typedef struct { Play *items; int count, room; } Plays;
 

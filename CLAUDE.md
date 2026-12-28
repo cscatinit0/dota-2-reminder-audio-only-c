@@ -52,6 +52,7 @@ Code is in `src`, pictures and texts in `assets` (all inside the exe). The compi
 - The window only edits the text files. It keeps comments and other lines as they are.
 - A disabled reminder is a row with `//` in front and at least 6 `|`, so other comments are not shown. The window shows it in gray.
 - Cells are edited in the table: one click or Enter opens a field over the cell (`cell_edit`). Rows can be dragged. Duplicate and Delete are icons beside the table. Delete asks first.
+- The Play icon after the reminder reads its text once, without `count` (`play_row` in `gui.c`, `start_preview` in `sound.c`). Every preview has a number, reminders of the match have 0: so Stop, a click on another Play or a change of the table stops only the preview. It never makes a row glow.
 - Text fields and the open list are controls of Windows, all other parts are drawn.
 - The window keeps everything in the global `app`. Windows can call `window_proc` again from inside of its functions: `app.busy` is true then and the message goes to Windows only. So message boxes open only after the work is done: set `app.question`, `end_work` opens the box, `use_answer` handles the answer.
 - Every group of rules that plays gets its own thread (`play_thread`). `one_sound` and `one_speech` let only one sound and one text play at a time. `CoIncrementMTAUsage` in `main.c` lets all threads use COM.
